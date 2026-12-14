@@ -4,7 +4,7 @@ defmodule Zaq.MixProject do
   def project do
     [
       app: :zaq,
-      version: "0.19.1",
+      version: "0.19.2",
       source_url: "https://github.com/www-zaq-ai/zaq",
       homepage_url: "https://www-zaq-ai.github.io/zaq/",
       licenses: ["AGPL-3.0-only"],
@@ -99,6 +99,13 @@ defmodule Zaq.MixProject do
       {:swoosh, "~> 1.16"},
       {:gen_smtp, "~> 1.2"},
       {:req, "~> 0.6", override: true},
+      # Preserve trailers on empty chunked HTTP/1.1 responses (sneako/finch#412).
+      # Remove this override when a compatible Hex release contains the fix (zaq-bjp).
+      {:finch, github: "sneako/finch", branch: "main", override: true},
+      {:grpc, "~> 1.1.0"},
+      {:grpc_server, "~> 1.1.0", only: :test},
+      {:gun, "~> 2.7.0"},
+      {:protobuf, "~> 0.17"},
       # Wake queued Finch callers after borrower cancellation (upstream PR #54).
       # Replace this pin with a Hex release containing the fix when available.
       {:nimble_pool,
@@ -117,7 +124,7 @@ defmodule Zaq.MixProject do
       {:hammer, "~> 7.5.0"},
       {:pgvector, "~> 0.3.1"},
       {:oban, "~> 2.20.3"},
-      {:mdex, "~> 0.13.5"},
+      {:mdex, "~> 0.15.0"},
       {:nimble_csv, "~> 1.2"},
       {:mailroom, "~> 0.7.1"},
       {:lingua, "~> 0.3.6"},
@@ -125,9 +132,9 @@ defmodule Zaq.MixProject do
       {:sage, "~> 0.6.3"},
 
       # Jido Ecosystem
-      # {:llm_db, "~> 2026.5", runtime: false, override: true},
+      {:llm_db, "~> 2026.5", runtime: false, override: true},
       # https://github.com/agentjido/llmdb/pull/389
-      {:llm_db, github: "agentjido/llmdb", runtime: false, override: true},
+      # {:llm_db, github: "agentjido/llmdb", runtime: false, override: true},
       {:jido, "~> 2.4"},
       {:jido_action, github: "agentjido/jido_action", branch: "main", override: true},
       {:lua, "~> 1.0.2"},
@@ -145,7 +152,7 @@ defmodule Zaq.MixProject do
       #  path: "/Users/julien/Documents/Repos/Github/OSS/jido/chat/jido_chat_telegram",
       #  override: true},
       {:jido_chat_telegram, github: "agentjido/jido_chat_telegram", branch: "main"},
-      {:jido_ai, github: "jfayad/jido_ai", branch: "main", override: true},
+      {:jido_ai, github: "agentjido/jido_ai", branch: "main", override: true},
       # {:jido_ai, path: "/Users/julien/Documents/Repos/Github/OSS/jido/jido_ai", override: true},
       # Bump zoi to avoid conflicts with deps using the old 0.17.1 (jido_connect)
       {:zoi, "~> 0.18.11", override: true},
@@ -202,7 +209,8 @@ defmodule Zaq.MixProject do
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:doctor, "~> 0.22", only: [:dev], runtime: false},
       {:excoveralls, "~> 0.18.5", only: :test},
-      {:mox, "~> 1.2", only: :test}
+      {:mox, "~> 1.2", only: :test},
+      {:playwright, "~> 1.65", hex: :playwright_ex, only: [:dev, :test]}
     ]
   end
 
@@ -226,7 +234,7 @@ defmodule Zaq.MixProject do
       "ecto.setup": ["ecto.create", "db.extensions", "ecto.migrate"],
       "ecto.reset": ["ecto.drop", "ecto.setup"],
       test: ["ecto.create --quiet", "db.extensions --quiet", "ecto.migrate --quiet", "test"],
-      e2e: ["cmd npm --prefix test/e2e run test:journeys --"],
+      e2e: &e2e/1,
       storybook: ["cmd npm --prefix test/e2e run test:storybook"],
       "assets.setup": ["tailwind.install --if-missing", "esbuild.install --if-missing"],
       "assets.build": ["compile"] ++ tailwind_builds() ++ ["esbuild zaq"],
@@ -327,6 +335,38 @@ defmodule Zaq.MixProject do
     Mix.Task.run("assets.setup")
     Mix.Task.run("assets.build")
     Mix.Task.run("zaq.python.fetch")
+  end
+
+  # mix e2e [mix test args]: builds the assets, migrates the E2E database, then runs the browser
+  # suite (test/e2e_pw, or the test/ paths given) with the server in the test VM on :4002.
+  defp e2e(args) do
+    env = [
+      {"PORT", "4002"},
+      {"MIX_ENV", "test"},
+      {"E2E", "1"},
+      {"MIX_BUILD_PATH", "_build/test-e2e"}
+    ]
+
+    tasks = [
+      ["assets.setup"],
+      ["assets.build"],
+      ["ecto.create", "--quiet"],
+      ["db.extensions", "--quiet"],
+      ["ecto.migrate", "--quiet"],
+      # No --only e2e: it would override a path's :line filter. test/e2e_pw holds only :e2e tests.
+      [
+        "test"
+        | if(Enum.any?(args, &String.starts_with?(&1, "test/")),
+            do: args,
+            else: ["test/e2e_pw" | args]
+          )
+      ]
+    ]
+
+    for task <- tasks do
+      {_, status} = System.cmd("mix", task, env: env, into: IO.stream())
+      if status != 0, do: Mix.raise("mix #{Enum.join(task, " ")} failed")
+    end
   end
 
   defp docs do

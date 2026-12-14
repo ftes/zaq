@@ -84,13 +84,27 @@ defmodule Zaq.Agent.Tools.ActionContract do
   Normalizes params and runs the action through `Jido.Exec.run/4`.
 
   Returns Jido's result envelope unchanged.
+
+  Set `trace_payload: false` for an internal Action whose arguments and result
+  must not leave the caller. Lifecycle, identity and outcome are still traced.
   """
   @spec execute(module(), map(), map(), keyword()) :: term()
   def execute(module, params, context \\ %{}, opts \\ [])
       when is_atom(module) and is_map(params) do
+    {trace_payload?, opts} = Keyword.pop(opts, :trace_payload, true)
+
     case invocation(context) do
-      nil -> execute_action(module, params, context, opts)
-      invocation -> execute_traced(module, params, context, opts, invocation)
+      nil ->
+        execute_action(module, params, context, opts)
+
+      invocation ->
+        execute_traced(
+          module,
+          params,
+          context,
+          opts,
+          Map.put(invocation, :trace_payload?, trace_payload?)
+        )
     end
   end
 
@@ -170,14 +184,18 @@ defmodule Zaq.Agent.Tools.ActionContract do
   defp result_evidence(result), do: {"unknown", result}
 
   defp emit(invocation, module, kind, data) do
+    tool_name = action_name(module)
+
     data =
       data
+      |> trace_payload(invocation.trace_payload?)
       |> Map.new(fn {key, value} ->
-        # Arguments never carry artifact bytes, even on the agent route.
         evidence =
-          if key == :result and invocation.artifacts?,
-            do: TraceEvidence.result(value),
-            else: TraceEvidence.metadata(value)
+          case key do
+            :arguments -> TraceEvidence.arguments(tool_name, value)
+            :result when invocation.artifacts? -> TraceEvidence.result(value)
+            _ -> TraceEvidence.metadata(value)
+          end
 
         {key, evidence}
       end)
@@ -195,7 +213,7 @@ defmodule Zaq.Agent.Tools.ActionContract do
         request_id: invocation.request_id,
         run_id: invocation.run_id,
         tool_call_id: invocation.tool_call_id,
-        tool_name: action_name(module),
+        tool_name: tool_name,
         data: data
       })
 
@@ -208,6 +226,9 @@ defmodule Zaq.Agent.Tools.ActionContract do
   catch
     _, _ -> trace_failure()
   end
+
+  defp trace_payload(data, false), do: Map.drop(data, [:arguments, :result])
+  defp trace_payload(data, _enabled), do: data
 
   defp action_name(module) do
     if Code.ensure_loaded?(module) and function_exported?(module, :name, 0),

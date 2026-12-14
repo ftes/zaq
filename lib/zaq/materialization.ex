@@ -16,7 +16,9 @@ defmodule Zaq.Materialization do
   @doc "Returns the shared request-time MIME option names for document materializers."
   def document_mime_options, do: @document_mime_options
 
-  @spec materialize(String.t(), map(), String.t(), map()) :: {:ok, map()} | {:error, String.t()}
+  @doc "Redeems a signed handle. Trusted callers can set `:materialization_max_bytes` for Disk reads."
+  @spec materialize(String.t(), map(), String.t(), map()) ::
+          {:ok, map()} | {:error, String.t() | :file_too_large}
   def materialize(
         handle,
         context \\ %{},
@@ -36,9 +38,10 @@ defmodule Zaq.Materialization do
     handle_opts = Map.get(context, :materialization_handle_opts, [])
 
     with {:ok, %{type: type, locator: locator}} <- Handle.verify(handle, handle_opts),
-         {:ok, handler} <- Registry.lookup(type) do
+         {:ok, handler, locator, options} <- Registry.resolve(type, locator, options) do
       case materialize_with_handler(handler, locator, context, options) do
         {:ok, payload} -> normalize_payload(payload, context, error_prefix, depth)
+        {:error, :file_too_large} = error -> error
         {:error, reason} -> {:error, "#{error_prefix}: #{format_reason(reason)}"}
         other -> {:error, "#{error_prefix}: unexpected materialize response #{inspect(other)}"}
       end
@@ -113,7 +116,8 @@ defmodule Zaq.Materialization do
          depth
        )
        when is_binary(handle) do
-    with {:ok, %{record: nested}} <- materialize_handle(handle, context, prefix, depth + 1, %{}) do
+    with {:ok, %{record: nested}} <-
+           materialize_handle(handle, context, prefix, depth + 1, %{}) do
       {:ok, %{record: merge_record(record, nested)}}
     end
   end

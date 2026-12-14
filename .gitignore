@@ -45,6 +45,7 @@ npm-debug.log
 !/priv/python/crawler-ingest.revision
 /.venv/
 # Playwright E2E artifacts
+/test-results/
 /test/e2e/node_modules/
 /test/e2e/.auth/
 /test/e2e/test-results/
@@ -92,6 +93,10 @@ db_snapshots/
 # other files under scripts remain ignored.
 !/scripts/
 /scripts/*
+!/scripts/generate_extension_proto.exs
+!/scripts/lib/
+/scripts/lib/*
+!/scripts/lib/extension_proto.exs
 !/scripts/setup_postgres_extensions.sql
 !/scripts/setup_paradedb_extensions.sql
 !/scripts/setup_development_extensions.sql

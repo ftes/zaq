@@ -63,6 +63,9 @@ config :zaq,
   generators: [timestamp_type: :utc_datetime]
 
 config :mime, :types, %{
+  "audio/flac" => ["flac"],
+  "audio/mp4" => ["m4a"],
+  "audio/ogg" => ["oga", "ogg"],
   "application/jsonc" => ["jsonc"],
   "application/vnd.zaq-license" => ["zaq-license"]
 }
@@ -126,8 +129,6 @@ config :esbuild,
     cd: Path.expand("../assets", __DIR__),
     env: %{"NODE_PATH" => [Path.expand("../deps", __DIR__), Mix.Project.build_path()]}
   ]
-
-config :license_manager, :repo, Zaq.Repo
 
 # Configure tailwind (the version is required)
 config :tailwind,

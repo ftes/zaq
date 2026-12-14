@@ -613,6 +613,14 @@ defmodule Zaq.Channels.Api do
       when is_map(params) do
     data_source_module = Keyword.get(event.opts, :data_source_bridge_module, DataSourceBridge)
 
+    params = Map.drop(params, ["required_record_fields", :required_record_fields])
+
+    params =
+      case event.opts[:required_record_fields] do
+        [_ | _] = fields -> Map.put(params, "required_record_fields", fields)
+        _ -> params
+      end
+
     %{
       event
       | response:
@@ -973,19 +981,45 @@ defmodule Zaq.Channels.Api do
         :http_request,
         _context
       ) do
+    preparation_opts = Keyword.put(event.opts, :action, :prepare_http_request)
+    confidential? = event.opts[:confidential] == true
+
     response =
       request
-      |> Event.new(:engine, opts: [action: :prepare_http_request])
+      |> Event.new(:engine, opts: preparation_opts)
       |> NodeRouter.dispatch()
       |> Map.fetch!(:response)
       |> case do
-        {:ok, prepared} -> HttpClient.request(prepared)
-        {:error, _reason, _message} = error -> error
-        {:error, reason} -> {:error, reason}
-        other -> {:error, {:invalid_preparation_response, other}}
+        {:ok, prepared} ->
+          HttpClient.request(prepared, confidential: confidential?)
+
+        {:error, :method_not_allowed, _message} = error when confidential? ->
+          {:error, {:http_not_dispatched, :method_not_allowed, error}}
+
+        {:error, _reason, _message} = error when confidential? ->
+          {:error, {:http_not_dispatched, :configuration_rejected, error}}
+
+        {:error, _reason, _message} = error ->
+          error
+
+        {:error, reason} ->
+          {:error, reason}
+
+        other ->
+          {:error, {:invalid_preparation_response, other}}
       end
 
-    %{event | response: response}
+    case response do
+      {:error, {:http_not_dispatched, reason, error}} ->
+        %{
+          event
+          | response: error,
+            assigns: Map.put(event.assigns, :http_not_dispatched_reason, reason)
+        }
+
+      other ->
+        %{event | response: other}
+    end
   end
 
   # A plain map never reaches the executor: only `Zaq.HttpRequest`

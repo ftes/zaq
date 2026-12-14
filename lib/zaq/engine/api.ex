@@ -26,6 +26,8 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.Conversations.MessageDelivery
   alias Zaq.Engine.DataSources
   alias Zaq.Engine.EmailConnectorSettings
+  alias Zaq.Engine.Extension
+  alias Zaq.Engine.Extension.Actions, as: ExtensionActions
   alias Zaq.Engine.History.{CommunicationPolicy, Delivery}
   alias Zaq.Engine.HistoryIngress
   alias Zaq.Engine.IncomingMessageRouter
@@ -47,6 +49,54 @@ defmodule Zaq.Engine.Api do
   alias Zaq.System
 
   @impl true
+  def handle_event(
+        %Event{request: %{purpose: :portal_connect}} = event,
+        :extension_health,
+        _context
+      ) do
+    response =
+      with true <- Keyword.get(event.opts, :confidential) == true,
+           %{user_id: id} <- event.actor,
+           %{id: ^id, must_change_password: true, role: %{name: "super_admin"}} <-
+             Accounts.bootstrap_admin_pending_onboarding() do
+        {:ok, Extension.snapshot(event.opts)}
+      else
+        _ -> {:error, :unauthorized}
+      end
+
+    %{event | response: response}
+  end
+
+  def handle_event(%Event{request: %{}} = event, :extension_health, _context) do
+    response =
+      with true <- Keyword.get(event.opts, :confidential) == true,
+           {:ok, _user} <- BOActor.current_user(event.actor) do
+        {:ok, Extension.snapshot(event.opts)}
+      else
+        _ -> {:error, :unauthorized}
+      end
+
+    %{event | response: response}
+  end
+
+  def handle_event(%Event{} = event, :extension_enrollment, _context) do
+    response =
+      with true <- Keyword.get(event.opts, :confidential) == true,
+           {:ok, %{role: %{name: "super_admin"}}} <- BOActor.current_user(event.actor) do
+        case event.request do
+          %{operation: operation} = request ->
+            Extension.enrollment(operation, request, event.opts)
+
+          _ ->
+            {:error, :invalid_argument}
+        end
+      else
+        _ -> {:error, :unauthorized}
+      end
+
+    %{event | request: nil, response: response}
+  end
+
   def handle_event(%Event{} = event, :manage_live_update_settings, _context) do
     response =
       with true <- Keyword.get(event.opts, :confidential) == true,
@@ -521,7 +571,7 @@ defmodule Zaq.Engine.Api do
 
           opts =
             event.opts
-            |> Keyword.take([:accounts_module, :people_module, :skip_permissions, :person_id])
+            |> Keyword.take([:accounts_module, :people_module, :skip_permissions])
             |> Keyword.put(:actor, event.actor)
 
           %{event | response: notifications_module.notify_users(user_ids, attrs, opts)}
@@ -625,7 +675,7 @@ defmodule Zaq.Engine.Api do
   def handle_event(%Event{} = event, :prepare_http_request, _context) do
     case event.request do
       %Zaq.HttpRequest{} = request ->
-        %{event | response: OutboundHttp.prepare(request)}
+        %{event | response: OutboundHttp.prepare(request, event_opts: event.opts)}
 
       other ->
         %{event | response: {:error, {:invalid_request, other}}}
@@ -847,6 +897,25 @@ defmodule Zaq.Engine.Api do
     end
   end
 
+  def handle_event(%Event{} = event, :extension_action, _context),
+    do: ExtensionActions.handle_event(event)
+
+  def handle_event(%Event{} = event, :extension_action_completed, _context),
+    do: ExtensionActions.deliver_completion(event)
+
+  def handle_event(%Event{} = event, :system_config_get_grpc_max_message_bytes, _context),
+    do: %{event | response: System.get_grpc_max_message_bytes()}
+
+  def handle_event(
+        %Event{request: %{mib: mib}} = event,
+        :system_config_set_grpc_max_message_mib,
+        _context
+      ),
+      do: %{event | response: System.set_grpc_max_message_mib(mib)}
+
+  def handle_event(%Event{} = event, :system_config_set_grpc_max_message_mib, _context),
+    do: %{event | response: {:error, :invalid_grpc_max_message_size}}
+
   def handle_event(%Event{} = event, :system_config_get_global_base_url, _context),
     do: %{event | response: System.get_global_base_url()}
 
@@ -924,6 +993,26 @@ defmodule Zaq.Engine.Api do
 
   def handle_event(%Event{} = event, :system_config_get_decision_model_config, _context) do
     %{event | response: System.get_decision_model_config()}
+  end
+
+  def handle_event(%Event{} = event, :system_config_get_transcription_model_config, _context) do
+    %{event | response: System.get_transcription_model_config()}
+  end
+
+  def handle_event(%Event{} = event, :system_config_save_transcription_model_config, _context) do
+    response =
+      with true <- Keyword.get(event.opts, :confidential) == true,
+           {:ok, %{role: %{name: role}}} when role in ["admin", "super_admin"] <-
+             BOActor.current_user(event.actor) do
+        case event.request do
+          %{attrs: attrs} when is_map(attrs) -> System.save_transcription_model_config(attrs)
+          _ -> {:error, :invalid_request}
+        end
+      else
+        _ -> {:error, :unauthorized}
+      end
+
+    %{event | response: response}
   end
 
   def handle_event(%Event{} = event, :system_config_save_decision_model_config, _context) do

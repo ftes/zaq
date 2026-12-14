@@ -87,13 +87,12 @@ skip_permissions = Map.get(context, :skip_permissions, false)
 # Never: skip_permissions = is_nil(person_id)
 ```
 
-For person-scoped tools the identity must come from the **trusted execution context**,
-never from LLM-supplied parameters: `ctx[:actor].person.id` is canonical, with
-`ctx[:person_id]` kept on the chat path as a derived convenience from the normalized
-actor. An LLM-facing `person_id` parameter may
-be honored only under `ctx[:skip_permissions] == true` (see
-`Zaq.Agent.Tools.Accounts.History` for the reference implementation). Blank/empty-string
-IDs never resolve to an identity.
+`context.actor` is the only supported caller identity for configured-agent tools
+and workflow steps. Use `ActorNormalizer` to read person and team IDs from the
+trusted actor, including actors loaded from JSON. Do not read caller IDs from
+flat context keys or model parameters. A tool parameter may identify a target;
+it does not supply authorization. For example, `Accounts.History` honors an
+explicit target person only under `context[:skip_permissions] == true`.
 
 ---
 
@@ -563,7 +562,9 @@ without safe permission mutation support return `:unsupported`.
   IDs are unavailable without distinguishing the reason. Every fetch rechecks
   trusted permissions and source scope. See [Ingestion](ingestion.md#knowledge-chunk-navigation)
   for adjacency and ID lifetime.
-  Permission regression coverage exercises all three search modes and exact fetch
+  Search, exact fetch, and knowledge overview derive access from the same actor
+  and keep source restrictions separate from explicit permission bypass.
+  Permission regression coverage exercises all three search modes, fetch, and overview
   through real Ingestion/SQL checks, including person/team grants, nil identity,
   trusted bypass, source restrictions, and revocation between search and fetch.
   The configured-agent navigation test uses a controlled external provider to
@@ -575,8 +576,8 @@ without safe permission mutation support return `:unsupported`.
 - Recalls the requesting person's past conversations by topic (`query`) and/or time
   window (`last_n_days` integer or ISO `from_date`/`to_date`), grouped per conversation
   with titles
-- Identity is resolved from the trusted actor context (`ctx[:actor].person.id`; chat also
-  passes derived `ctx[:person_id]`); the `person_id` parameter is honored only on `skip_permissions` runs
+- Caller identity comes from `context.actor`; the `person_id` target parameter
+  is honored only on `skip_permissions` runs.
 - Doubles as a workflow action (`use Zaq.Engine.Workflows.Action`)
 - Both `conversations[].messages[]` and flat `messages[]` preserve Conversations'
   structured `author` and `timestamp` metadata beside unchanged message content.
@@ -856,6 +857,10 @@ hierarchy/origin metadata, never a native ID prefix or a tool-name guess.
   ReqLLM evaluation adapter; it never uses generation-provider fallback. Generation-only
   sampling options are omitted. ZAQRouter declares runtime and operation metadata and
   delegates decision and reranking execution to ReqLLM's shared catalog gateway.
+- Dedicated transcription uses the global transcription pair and requires a catalog
+  execution contract plus a ReqLLM transcription adapter. It retains the configured
+  provider and endpoint and omits generation sampling. Unknown models fail without
+  falling back to a chat model or another provider.
 - Dedicated reranking resolves catalog models before generation-provider fallback,
   retaining provider identity, aliases and execution contracts for ReqLLM's shared
   adapters. Generation rejects catalog models explicitly marked non-chat; native
@@ -907,6 +912,26 @@ HTTP execution with a monotonic `decision_deadline`; normal Jido execution owns
 the outer timeout and cancellation. See [system configuration](system-config.md)
 for model ownership and migration.
 
+### Audio transcription (`Zaq.Agent.Actions.TranscribeAudio`)
+
+Transcribes one canonical file Record carrying a signed materialization handle.
+Agent use requires explicit enablement of `general.transcribe_audio`; registration
+does not enable it by default. Runtime Record aliases resolve through the existing
+semantic Record pipeline before invoking the same Action used by workflows.
+Source handlers authorize redemption using trusted caller context; the Action
+never reads paths or retrieves source files itself. It decodes base64 when the
+materializer declares it and validates the filename, audio MIME type, container
+signature, nonempty bytes and a 25 MiB limit (or a smaller artifact limit).
+Inline bytes cannot bypass source authorization.
+
+The global transcription pair and ProviderSpec resolve the runtime. ReqLLM owns
+transcription requests, with no automatic retries and a 30-second deadline that
+trusted callers can shorten. Jido and StepRunner retain execution ownership.
+The Action declares a 60-second agent-tool budget for source materialization and
+inference; Factory discovers it through the shared per-tool timeout contract.
+Success returns only `%{text: transcript}`; empty transcripts and failures return
+bounded `transcription_*` codes without provider payloads or audio.
+
 ### Query Filters (`Zaq.Agent.QueryFilters`)
 - Canonical helper module for retrieval filter normalization and composition
 - Prevents ad-hoc filter shaping across retrieval callers
@@ -934,6 +959,9 @@ for model ownership and migration.
 - Assistant messages use their original response body without added attribution.
   Legitimate body text and attachment functionality are preserved. Attachment
   formatting continues to use the exact runtime's opaque aliases for both roles.
+- `workflow.run_agent` forwards ordered Records as incoming attachments. It leaves
+  their handles unresolved. The receiving agent sees them through the ordinary
+  attachment presentation path and can request content with its enabled tools.
 - Persisted input uses the authorized stored-message projection, never a fresh
   clock or later incoming timestamp hint. For non-persisted Engine-resolved input,
   only an existing trusted source time is shown; otherwise the time annotation is
@@ -1035,6 +1063,8 @@ for model ownership and migration.
 - `RequestEstimator` estimates a full outbound request from messages, tools, schemas, options, model metadata, and structured-output config using the runtime fixed character/token coefficient.
 - Binary content-part data (including skill PDFs and images) is counted using its base64 representation, matching ReqLLM's JSON encoding without modifying model-bound bytes. This is a textual size heuristic, not a provider-specific media token count.
 - `RequestTransformer` is registered as the Jido ReAct `request_transformer` and runs before every model turn.
+- Configured agents request a generation limit per model call. Existing and new agents start at 4,096 tokens; reasoning uses the provider default unless explicitly configured. Dedicated fields override equivalent advanced JSON options. The transformer reserves the requested generation limit, then applies the 5% safety margin and any known separate input limit. Provider enforcement varies.
+- Save validates limits and reasoning controls advertised by the model catalog. Missing metadata permits saving an unverified setting. ReqLLM translates it at runtime; ZAQ surfaces a safe error if translation rejects the setting, reports ignoring it, or would raise the generation limit above the reservation.
 - Enforcement is non-destructive: it may omit older history from a provider request, but it does not truncate Jido's retained context/state.
 - Eviction removes oldest eligible logical history units without reordering retained
   messages. A leading system prompt stays leading; multiple or interleaved system
@@ -1042,6 +1072,7 @@ for model ownership and migration.
   kept or removed together, including when a unit intersects the active boundary.
 - Mandatory request material is preserved: system messages, the latest user turn, active ReAct/tool interaction, tools, and output schema. If mandatory material cannot fit after reserving output tokens and safety margin, the transformer returns `context_window_exceeded` instead of sending an invalid provider request.
 - `Zaq.Agent.ErrorMessage` maps `context_window_exceeded` failures to safe, actionable user-facing messages and metadata `error_type: :context_window_exceeded`.
+- A final answer that hits the provider's output limit is surfaced as `error_type: :output_limit_reached`. Visible partial text is returned with the notice; a completed tool call can still proceed to the next model turn.
 
 ### Prompt Security (`Zaq.Agent.PromptGuard`)
 - `validate/1` — blocks prompt injection and persona hijacking at entry point
